@@ -1,5 +1,4 @@
 import Dexie, { Table } from 'dexie';
-import { Task, SyncQueueItem } from '@/types/task';
 
 export class AppDatabase extends Dexie {
   tasks!: Table;

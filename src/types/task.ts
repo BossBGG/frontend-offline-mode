@@ -20,7 +20,7 @@ export interface SyncQueueItem {
   id: string;
   taskId: string;
   operation: 'create' | 'update' | 'delete';
-  data: Partial;
+  data: Partial<Task>;
   timestamp: string;
   retries: number;
 }

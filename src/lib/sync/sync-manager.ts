@@ -1,7 +1,8 @@
 import { v4 as uuidv4 } from 'uuid';
 import { db } from '../db/dexie-db';
 import { taskApi, isOnline } from '../api/client';
-import { Task, SyncQueueItem } from '@/types/task';
+import { Task, SyncQueueItem } from '@/src/types/task';
+
 
 export class SyncManager {
   private static instance: SyncManager;
@@ -14,6 +15,13 @@ export class SyncManager {
     this.loadLastSyncTime();
   }
 
+  // Call this when client-side is available to ensure proper clientId
+  refreshClientId() {
+    if (typeof window !== 'undefined') {
+      this.clientId = this.getOrCreateClientId();
+    }
+  }
+
   static getInstance(): SyncManager {
     if (!SyncManager.instance) {
       SyncManager.instance = new SyncManager();
@@ -22,6 +30,12 @@ export class SyncManager {
   }
 
   private getOrCreateClientId(): string {
+    if (typeof window === 'undefined') {
+      // Generate a consistent UUID for server-side rendering
+      // This will be replaced with proper localStorage value on client-side
+      return '00000000-0000-0000-0000-000000000000';
+    }
+    
     let clientId = localStorage.getItem('clientId');
     if (!clientId) {
       clientId = uuidv4();
@@ -31,10 +45,16 @@ export class SyncManager {
   }
 
   private loadLastSyncTime() {
+    if (typeof window === 'undefined') {
+      return;
+    }
     this.lastSyncAt = localStorage.getItem('lastSyncAt');
   }
 
   private saveLastSyncTime(timestamp: string) {
+    if (typeof window === 'undefined') {
+      return;
+    }
     this.lastSyncAt = timestamp;
     localStorage.setItem('lastSyncAt', timestamp);
   }
@@ -43,7 +63,7 @@ export class SyncManager {
   async queueOperation(
     operation: 'create' | 'update' | 'delete',
     taskId: string,
-    data: Partial
+    data: Partial<Task>
   ) {
     const queueItem: SyncQueueItem = {
       id: uuidv4(),
@@ -75,25 +95,80 @@ export class SyncManager {
               await taskApi.create({ ...item.data, clientId: this.clientId });
               break;
             case 'update':
-              await taskApi.update(item.taskId, item.data);
+              // Extract only the fields that should be updated (exclude sync fields)
+              const { _synced, _pendingOperation, ...updateData } = item.data as any;
+              
+              try {
+                await taskApi.update(item.taskId, updateData);
+              } catch (updateError: any) {
+                // If version conflict, fetch latest version and retry
+                if (updateError.response?.status === 409) {
+                  console.warn(`Version conflict for task ${item.taskId}, fetching latest version`);
+                  const latestTask = await taskApi.getOne(item.taskId);
+                  // Merge local changes with latest version
+                  const mergedData = { ...latestTask, ...updateData, version: latestTask.version };
+                  await taskApi.update(item.taskId, mergedData);
+                } else {
+                  throw updateError;
+                }
+              }
               break;
             case 'delete':
               await taskApi.delete(item.taskId);
               break;
           }
 
-          // Mark task as synced
-          await db.tasks.update(item.taskId, { _synced: true });
+          // Mark task as synced and update with server response
+          if (item.operation === 'update') {
+            // For update operations, we need to get the updated task from server
+            const updatedTask = await taskApi.getOne(item.taskId);
+            await db.tasks.put({
+              ...updatedTask,
+              _synced: true,
+              _pendingOperation: undefined,
+            });
+          } else {
+            // For other operations, just mark as synced
+            await db.tasks.update(item.taskId, { _synced: true });
+          }
           
           // Remove from queue
           await db.syncQueue.delete(item.id);
-        } catch (error) {
+          
+          // If this was a delete operation, remove the task from local IndexedDB
+          if (item.operation === 'delete') {
+            await db.tasks.delete(item.taskId);
+          }
+        } catch (error: any) {
           console.error(`Failed to sync ${item.operation} for task ${item.taskId}:`, error);
           
-          // Increment retry count
+          // Handle specific HTTP errors
+          if (error.response) {
+            const status = error.response.status;
+            
+            // For 404 (Not Found) or 409 (Conflict), remove from queue as these are unrecoverable
+            if (status === 404 || status === 409) {
+              console.warn(`Removing ${item.operation} for task ${item.taskId} from queue - ${status === 404 ? 'Task not found' : 'Version conflict'}`);
+              await db.syncQueue.delete(item.id);
+              
+              // If task was deleted on server, also remove from local DB
+              if (status === 404) {
+                await db.tasks.delete(item.taskId);
+              }
+              continue;
+            }
+          }
+          
+          // Increment retry count for other errors
           await db.syncQueue.update(item.id, {
             retries: item.retries + 1,
           });
+          
+          // Remove from queue after max retries (5)
+          if (item.retries >= 4) {
+            console.error(`Max retries exceeded for ${item.operation} task ${item.taskId}, removing from queue`);
+            await db.syncQueue.delete(item.id);
+          }
         }
       }
     } finally {
@@ -110,7 +185,7 @@ export class SyncManager {
 
     try {
       // Get pending changes
-      const pendingTasks = await db.tasks.where('_synced').equals(false).toArray();
+      const pendingTasks = await db.tasks.where('_synced').equals(0).toArray();
       
       const changes = {
         created: pendingTasks.filter(t => t._pendingOperation === 'create'),
@@ -153,6 +228,9 @@ export class SyncManager {
   // Auto-sync on reconnect
   setupAutoSync() {
     if (typeof window === 'undefined') return;
+
+    // Ensure we have proper clientId on client-side
+    this.refreshClientId();
 
     window.addEventListener('online', () => {
       console.log('Back online - syncing...');
